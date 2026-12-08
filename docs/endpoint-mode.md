@@ -1,5 +1,8 @@
 # Endpoint mode: AirBind without changing the network
 
+> **⚠️ Untested.** Only the read-only `check` command has been run. See the
+> status note in the [README](../README.md).
+
 The router prototype needs control of the access point. Endpoint mode is for
 the other case: networks you do not own (campus guest Wi-Fi, hotels), or
 networks whose hardware cannot run OpenWrt or should not be changed.

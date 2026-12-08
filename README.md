@@ -14,10 +14,16 @@ static binding table, and stock OpenWrt components (hostapd, netifd, dnsmasq,
 fw4/nftables). The only new code is a config generator and a small monitor
 script.
 
-> **Status: design written, not yet built or tested.** Every step that depends
-> on hardware, driver, or OpenWrt-version behavior is listed in
-> [docs/verification.md](docs/verification.md). Work through it before
-> trusting any result.
+> **⚠️ Untested. Do not rely on this for real security.**
+>
+> Nothing here has been run against the AirSnitch attacks or deployed on a
+> real router. The router scripts have only been syntax-checked, and the
+> generator has been run against the example table. The endpoint script's
+> read-only `check` has been run; `apply`, `remove`, and `watch` have not.
+> The security claims depend on hardware, driver, and OpenWrt-version
+> behavior listed in [docs/verification.md](docs/verification.md). Work
+> through that checklist, and the plan in
+> [docs/evaluation.md](docs/evaluation.md), before trusting any result.
 
 ## How it works, in one table
 
