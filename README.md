@@ -43,6 +43,10 @@ From that row the generator derives everything else:
 See [docs/design.md](docs/design.md) for how each AirSnitch technique is
 stopped and what is deliberately left out.
 
+No control of the access point? [docs/endpoint-mode.md](docs/endpoint-mode.md)
+applies the same principles on the client instead, using a tunnel, kernel
+drops, and an inbound filter, for networks you cannot or do not want to change.
+
 ## Requirements
 
 - An OpenWrt router (23.05 or newer recommended) with a well-supported radio,
@@ -81,10 +85,12 @@ bindings.conf.example           the binding table (copy to bindings.conf; it hol
 scripts/airbind-gen             binding table -> UCI batch + nftables fragments
 scripts/airbind-install         applies the generated config on the router
 scripts/airbind-monitor         hostapd_cli action script: detects MAC takeover attempts
+scripts/airbind-endpoint        endpoint mode for Linux clients (check/apply/remove/watch)
 files/etc/init.d/airbind-monitor  procd service that runs the monitor
 docs/design.md                  threat model, attack-by-attack coverage, limitations
 docs/verification.md            assumptions to check on real hardware
 docs/evaluation.md              test plan: AirSnitch before/after, overhead, false alarms
+docs/endpoint-mode.md           AirBind on the client, for networks you cannot change
 ```
 
 ## Client requirement

@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# airbind-endpoint: AirBind's principles applied on a Linux client, for
+# networks whose access points you cannot change. See docs/endpoint-mode.md.
+#
+# Usage:
+#   airbind-endpoint check            read-only report (default)
+#   sudo airbind-endpoint apply       set kernel drops + install the inbound filter
+#   sudo airbind-endpoint remove      remove the inbound filter (sysctls stay until reboot)
+#   airbind-endpoint watch [SECONDS]  alert if the gateway's MAC changes (default every 5 s)
+#
+# Optional: AIRBIND_LAN_IF=wlan0 to override the detected LAN interface.
+# 'apply' changes only runtime state; see docs/endpoint-mode.md to persist it.
+set -euo pipefail
+
+TABLE=airbind_endpoint
+SYSCTLS=(
+    net.ipv4.conf.all.drop_unicast_in_l2_multicast=1
+    net.ipv6.conf.all.drop_unicast_in_l2_multicast=1
+    net.ipv4.conf.all.drop_gratuitous_arp=1
+)
+
+lan_if() {
+    if [[ -n "${AIRBIND_LAN_IF:-}" ]]; then
+        echo "$AIRBIND_LAN_IF"
+        return
+    fi
+    # The physical default route lives in the main table, even when a VPN
+    # overrides it through policy routing.
+    ip -4 route show default table main | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}'
+}
+
+gateway_ip() {
+    ip -4 route show default table main dev "$1" | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit }}'
+}
+
+gateway_mac() {
+    ip neigh show "$2" dev "$1" | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") { print $(i + 1); exit }}'
+}
+
+ok() { printf '  [ok]   %s\n' "$*"; }
+warn() { printf '  [warn] %s\n' "$*"; }
+
+check() {
+    local lan dev sysctl key want have ns ns_dev
+    lan=$(lan_if)
+    [[ -n "$lan" ]] || { echo "No default route in the main table; is the network up?" >&2; exit 1; }
+    echo "LAN interface: $lan"
+
+    echo "1. Tunnel"
+    dev=$(ip route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+    if [[ "$dev" == "$lan" ]]; then
+        warn "internet traffic leaves in the clear on $lan; start a full tunnel (WireGuard, or a Tailscale exit node)"
+    else
+        ok "internet traffic goes through $dev"
+    fi
+    while read -r ns; do
+        ns_dev=$(ip route get "$ns" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+        if [[ "$ns" == 127.* ]]; then
+            ok "DNS uses a local stub ($ns); check its upstream with: resolvectl status"
+        elif [[ "$ns_dev" == "$lan" ]]; then
+            warn "DNS server $ns is reached in the clear on $lan"
+        else
+            ok "DNS server $ns is reached through ${ns_dev:-?}"
+        fi
+    done < <(awk '$1 == "nameserver" && $2 !~ /:/ { print $2 }' /etc/resolv.conf)
+
+    echo "2. Kernel drops"
+    for sysctl in "${SYSCTLS[@]}"; do
+        key=${sysctl%=*}
+        want=${sysctl#*=}
+        have=$(sysctl -n "$key" 2>/dev/null || echo "unsupported")
+        if [[ "$have" == "$want" ]]; then ok "$key = $have"; else warn "$key = $have (want $want)"; fi
+    done
+
+    echo "3. Inbound filter"
+    if nft list table inet "$TABLE" >/dev/null 2>&1; then
+        ok "table inet $TABLE is installed"
+    elif [[ $EUID -ne 0 ]]; then
+        warn "table inet $TABLE not visible (needs root to read; run 'sudo $0 check' to be sure)"
+    else
+        warn "table inet $TABLE is not installed; run: sudo $0 apply"
+    fi
+}
+
+apply() {
+    [[ $EUID -eq 0 ]] || { echo "apply needs root" >&2; exit 1; }
+    local lan sysctl
+    lan=$(lan_if)
+    [[ -n "$lan" ]] || { echo "No LAN interface found; set AIRBIND_LAN_IF" >&2; exit 1; }
+
+    for sysctl in "${SYSCTLS[@]}"; do
+        sysctl -qw "$sysctl" || echo "warning: could not set $sysctl" >&2
+    done
+
+    # Drop new inbound connections that arrive directly from the LAN interface.
+    # Replies, DHCP offers, and IPv6 neighbor discovery are still allowed.
+    # Traffic arriving through the tunnel interface is not affected.
+    nft -f - <<EOF
+table inet $TABLE
+delete table inet $TABLE
+table inet $TABLE {
+    chain input {
+        type filter hook input priority filter - 5; policy accept;
+        iifname != "$lan" accept
+        ct state established,related accept
+        udp sport 67 udp dport 68 accept
+        meta l4proto ipv6-icmp accept
+        counter drop comment "airbind: unsolicited inbound from the LAN"
+    }
+}
+EOF
+    echo "Applied on $lan. Local discovery (mDNS, printers, casting) on this LAN is now blocked."
+    echo "Undo the filter with: sudo $0 remove"
+}
+
+remove() {
+    [[ $EUID -eq 0 ]] || { echo "remove needs root" >&2; exit 1; }
+    nft delete table inet "$TABLE" 2>/dev/null && echo "Removed table inet $TABLE" || echo "Table inet $TABLE was not installed"
+}
+
+watch_gateway() {
+    local interval=${1:-5} lan gw mac last=""
+    lan=$(lan_if)
+    gw=$(gateway_ip "$lan")
+    [[ -n "$gw" ]] || { echo "No gateway on $lan" >&2; exit 1; }
+    echo "Watching gateway $gw on $lan every ${interval}s (Ctrl-C to stop)"
+    while true; do
+        ping -c 1 -W 1 "$gw" >/dev/null 2>&1 || true   # refresh the neighbor entry
+        mac=$(gateway_mac "$lan" "$gw")
+        if [[ -n "$mac" && -n "$last" && "$mac" != "$last" ]]; then
+            msg="airbind: gateway $gw changed MAC from $last to $mac on $lan"
+            echo "$(date '+%F %T') $msg"
+            logger -t airbind -p authpriv.warning "$msg" || true
+            command -v notify-send >/dev/null && notify-send -u critical "AirBind" "$msg" || true
+        fi
+        [[ -n "$mac" ]] && last=$mac
+        sleep "$interval"
+    done
+}
+
+case "${1:-check}" in
+    check) check ;;
+    apply) apply ;;
+    remove) remove ;;
+    watch) watch_gateway "${2:-5}" ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "unknown command: $1 (try --help)" >&2; exit 2 ;;
+esac
