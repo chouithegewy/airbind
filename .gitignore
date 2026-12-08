@@ -1,0 +1,4 @@
+# The real binding table holds per-user passphrases.
+bindings.conf
+# Generated output (contains passphrases too).
+out/

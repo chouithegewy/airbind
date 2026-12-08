@@ -1,0 +1,75 @@
+#!/bin/sh
+# airbind-install: apply the output of airbind-gen on an OpenWrt router.
+#
+# Usage (as root on the router): sh scripts/airbind-install [OUT_DIR]
+#
+# 1. Backs up /etc/config to /root/airbind-backup-<timestamp>.tar.gz
+# 2. Removes earlier AirBind (ab_*) UCI sections, applies out/uci-batch, commits
+# 3. Installs the nftables fragments and checks the full ruleset with fw4
+# 4. Installs and starts airbind-monitor
+# 5. Reloads wireless, network, dnsmasq, and the firewall
+#
+# To undo: restore the backup with
+#   tar -xzf /root/airbind-backup-<timestamp>.tar.gz -C /
+# then remove /usr/share/nftables.d/*/*airbind* and reboot.
+set -eu
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+out=${1:-$here/out}
+
+[ "$(id -u)" = 0 ] || { echo "run as root on the router" >&2; exit 1; }
+[ -f /etc/openwrt_release ] || { echo "this is not an OpenWrt system" >&2; exit 1; }
+command -v fw4 >/dev/null || { echo "fw4 not found (OpenWrt 22.03 or newer required)" >&2; exit 1; }
+command -v hostapd_cli >/dev/null || { echo "hostapd_cli not found: opkg install hostapd-utils" >&2; exit 1; }
+for f in uci-batch table-pre.nft zone-check.nft macs; do
+    [ -f "$out/$f" ] || { echo "missing $out/$f: run scripts/airbind-gen first" >&2; exit 1; }
+done
+. "$here/airbind.env"
+
+backup="/root/airbind-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+tar -czf "$backup" -C / etc/config
+echo "Backed up /etc/config to $backup"
+
+# Remove sections from a previous run so removed users disappear too.
+for cfg in wireless network dhcp firewall; do
+    uci -q show "$cfg" | sed -n "s/^$cfg\.\(ab_[A-Za-z0-9_]*\)=.*/\1/p" | sort -u |
+        while read -r section; do uci delete "$cfg.$section"; done
+done
+uci -q delete "wireless.$AIRBIND_IFACE" || true
+
+uci batch < "$out/uci-batch"
+uci commit
+
+nft_dir=/usr/share/nftables.d
+mkdir -p "$nft_dir/table-pre" "$nft_dir/chain-pre/input_airbind" "$nft_dir/chain-pre/forward_airbind"
+cp "$out/table-pre.nft" "$nft_dir/table-pre/30-airbind.nft"
+cp "$out/zone-check.nft" "$nft_dir/chain-pre/input_airbind/30-airbind.nft"
+cp "$out/zone-check.nft" "$nft_dir/chain-pre/forward_airbind/30-airbind.nft"
+
+if ! fw4 check; then
+    echo "fw4 rejected the ruleset; removing AirBind nftables fragments. UCI changes are kept." >&2
+    rm -f "$nft_dir/table-pre/30-airbind.nft" \
+          "$nft_dir/chain-pre/input_airbind/30-airbind.nft" \
+          "$nft_dir/chain-pre/forward_airbind/30-airbind.nft"
+    exit 1
+fi
+
+mkdir -p /etc/airbind /usr/libexec
+cp "$here/airbind.env" /etc/airbind/airbind.env
+cp "$out/macs" /etc/airbind/macs
+chmod 600 /etc/airbind/macs
+cp "$here/scripts/airbind-monitor" /usr/libexec/airbind-monitor
+cp "$here/files/etc/init.d/airbind-monitor" /etc/init.d/airbind-monitor
+chmod 755 /usr/libexec/airbind-monitor /etc/init.d/airbind-monitor
+
+wifi reload
+/etc/init.d/network reload
+/etc/init.d/dnsmasq restart
+fw4 reload
+
+# hostapd control sockets appear after wifi comes up.
+sleep 5
+/etc/init.d/airbind-monitor enable
+/etc/init.d/airbind-monitor restart
+
+echo "AirBind applied. Check: logread -e airbind ; nft list set inet fw4 airbind_bind"

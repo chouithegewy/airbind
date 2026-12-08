@@ -1,0 +1,47 @@
+#!/bin/sh
+# airbind-monitor: hostapd_cli action script.
+#
+# Run as:  hostapd_cli -i <ctrl-iface> -a /usr/libexec/airbind-monitor
+# (files/etc/init.d/airbind-monitor starts one per interface in
+# AIRBIND_MONITOR_IFACES). hostapd_cli calls this script as:
+#   airbind-monitor <ctrl-iface> <event> [<mac> ...]
+#
+# Policy: a bound MAC may be associated only on the AirBind BSS, and only
+# once. If it appears on any other monitored BSS (for example an open guest
+# network) or on two BSSes at once, the newcomer is deauthenticated and the
+# attempt is logged. This is detection and cleanup for port stealing; the
+# per-MAC passphrases and per-user VLANs are what prevent it.
+
+iface=$1
+event=$2
+mac=$(echo "${3:-}" | tr 'A-F' 'a-f')
+
+[ "$event" = "AP-STA-CONNECTED" ] || exit 0
+[ -n "$mac" ] || exit 0
+
+. /etc/airbind/airbind.env
+grep -qx "$mac" /etc/airbind/macs 2>/dev/null || exit 0   # not a bound MAC
+
+log() { logger -t airbind -p authpriv.warning "$*"; }
+
+kick() {
+    hostapd_cli -i "$iface" deauthenticate "$mac" >/dev/null 2>&1
+    log "kicked $mac on $iface: $1"
+}
+
+# Which monitored BSSes currently have this MAC associated?
+elsewhere=""
+for other in $AIRBIND_MONITOR_IFACES; do
+    [ "$other" = "$iface" ] && continue
+    if hostapd_cli -i "$other" sta "$mac" 2>/dev/null | grep -q "^$mac"; then
+        elsewhere="$elsewhere $other"
+    fi
+done
+
+if [ "$iface" != "$AIRBIND_BSS_IFACE" ]; then
+    kick "bound MAC on a non-AirBind network${elsewhere:+ (also on$elsewhere)}"
+elif [ -n "$elsewhere" ]; then
+    kick "bound MAC already associated on$elsewhere"
+else
+    log "bound $mac connected on $iface"
+fi

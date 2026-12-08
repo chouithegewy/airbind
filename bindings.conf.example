@@ -1,0 +1,13 @@
+# AirBind binding table: one row per user.
+#
+# Copy to bindings.conf (git-ignored: it holds passphrases) and edit.
+#
+#   user        letters, digits, underscore; used in UCI section names
+#   vid         1-254, unique; VLAN ID and third octet of the user's /30
+#   mac         the client's stable MAC for this SSID, lowercase
+#   passphrase  8-63 characters, no spaces; generate one per user, for example:
+#               head -c 24 /dev/urandom | base64 | tr -d '/+='
+#
+# user   vid   mac                 passphrase
+alice    101   aa:bb:cc:00:01:01   replace-with-a-long-random-passphrase-1
+bob      102   aa:bb:cc:00:01:02   replace-with-a-long-random-passphrase-2
